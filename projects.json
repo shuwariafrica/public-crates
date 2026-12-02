@@ -26,6 +26,7 @@
       "repository_id": 1186348264,
       "crates": [
         "pamba",
+        "pamba-host",
         "pamba-windows",
         "pamba-windows-build"
       ],
@@ -42,16 +43,7 @@
         "windows-x64"
       ],
       "license": "Apache-2.0",
-      "git_sources": [
-        {
-          "repository": "https://github.com/microsoft/windows-rs",
-          "branch": "master",
-          "awaits": {
-            "crate": "windows-reactor",
-            "version": "0.101.0"
-          }
-        }
-      ]
+      "git_sources": []
     }
   }
 }
