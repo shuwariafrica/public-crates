@@ -35,7 +35,9 @@ main() {
   mapfile -t names <"${packaged}/order"
   for name in "${names[@]}"; do
     crate=$(one "${packaged}" "${name}-[0-9]*.crate")
-    tar -xzf "${crate}" -C "${work}"
+    # The shell opens the crate: Git Bash's GNU tar takes a drive letter's colon, as RUNNER_TEMP
+    # holds one on a Windows runner, for a remote host.
+    tar -xzf - -C "${work}" <"${crate}"
   done
   for name in "${names[@]}"; do
     patches=()
