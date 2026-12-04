@@ -21,8 +21,13 @@ cargo deny check
 cargo semver-checks
 ```
 
-`cargo semver-checks` compares each crate with its last release on crates.io; a crate with no
-release there is skipped, and the run's summary names it. `cargo package` is skipped while the
+`cargo semver-checks` compares each crate with the release it would choose from crates.io, built
+from the project's own signed tag of that release, `v<version>`: the tag is fetched from the
+project and verified against the project's `tag_signers` as a release's tag is, and the run fails
+where it is missing, unsigned or signed by anyone else. crates.io is never asked to resolve the
+project's own crates, so a release is compared with from the moment it is tagged, while the
+dependency age rule still holds every other crate. A crate with no release on crates.io is
+skipped, and the run's summary names it. `cargo package` is skipped while the
 project's `git_sources` lists any source, since a packaged crate resolves its dependencies from
 crates.io alone; the run's summary names each awaited crate and version.
 
