@@ -233,10 +233,15 @@ project_cases() {
 
 # packaged_case <name> <status> <text> <crates> [<failing crate>]: packaged.sh over a release of
 # those crates at 0.1.0, rustup and cargo stubs recording what they are asked; cargo fails for
-# <failing crate>.
+# <failing crate>. With PACKAGED_DRIVE set, the release sits under RUNNER_TEMP and packaged.sh is
+# handed it by RUNNER_TEMP's own drive-letter form, as a release's verify on Windows hands it.
 packaged_case() {
-  local name=$1 status=$2 text=$3 crates=$4 failing=${5:-} dir crate
-  dir=$(mktemp -d -p "${WORK}")
+  local name=$1 status=$2 text=$3 crates=$4 failing=${5:-} dir crate base=${WORK} handed
+  [[ -z "${PACKAGED_DRIVE:-}" ]] || base=$(cygpath -u "${RUNNER_TEMP:?}")
+  dir=$(mktemp -d -p "${base}")
+  handed=${dir}/packaged
+  [[ -z "${PACKAGED_DRIVE:-}" ]] || handed=${RUNNER_TEMP}/${dir##*/}/packaged
+  PACKAGED_DIR=${dir}
   mkdir -p "${dir}/bin" "${dir}/project" "${dir}/packaged" "${dir}/source"
   printf '#!/usr/bin/env bash\nprintf "%%s (overridden by %s/project/rust-toolchain.toml)\\n" 1.99.1-x86_64-unknown-linux-gnu\n' "${dir}" >"${dir}/bin/rustup"
   # shellcheck disable=SC2016
@@ -252,9 +257,25 @@ packaged_case() {
     printf '%s\n' "${crate}" >>"${dir}/packaged/order"
   done
   expect "packaged: ${name}" "${status}" "${text}" \
-    run_in "${dir}/project" env PATH="${dir}/bin:${PATH}" bash "${GATE}/checks/packaged.sh" "${dir}/packaged"
+    run_in "${dir}/project" env PATH="${dir}/bin:${PATH}" bash "${GATE}/checks/packaged.sh" "${handed}"
   PACKAGED_RECORD=$(<"${dir}/record")
   PACKAGED_PROJECT=${dir}/project
+}
+
+# A Windows runner's RUNNER_TEMP is a drive letter's path, which GNU tar reads as a remote host's.
+packaged_drive_cases() {
+  if [[ ! "${RUNNER_TEMP:-}" =~ ^[A-Za-z]:\\ ]]; then
+    printf 'FAIL packaged: RUNNER_TEMP is [%s], not a Windows runner'"'"'s drive-letter path\n' "${RUNNER_TEMP:-}"
+    failed=$((failed + 1))
+    return 0
+  fi
+  local tar_path tar_version
+  tar_path=$(command -v tar)
+  tar_version=$(tar --version)
+  printf 'note packaged: the tar packaged.sh finds is %s, %s\n' "${tar_path}" "${tar_version%%$'\n'*}"
+  PACKAGED_DRIVE=1 packaged_case "each crate builds unpacked from a directory named by RUNNER_TEMP's drive letter" 0 \
+    "+ cargo build, crate-b-0.1.0 unpacked" "crate-a crate-b"
+  rm -rf -- "${PACKAGED_DIR}"
 }
 
 packaged_cases() {
@@ -712,6 +733,7 @@ main() {
     licence_cases
     package_cases
     packaged_cases
+    packaged_drive_cases
     floor_cases
     semver_cases
     native_cases
