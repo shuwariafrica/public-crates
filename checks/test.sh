@@ -880,7 +880,7 @@ stop_agents() {
 }
 
 main() {
-  local self only=${1:-}
+  local self only=${1:-} gnupg_home default_home
   [[ -z "${only}" || "${only}" == windows ]] || {
     printf 'usage: checks/test.sh [windows]\n' >&2
     exit 2
@@ -894,6 +894,14 @@ main() {
   mkdir -- "${WORK}/semver-keys"
   (umask 077 && mkdir -- "${WORK}/semver-keys/ambient")
   export GNUPGHOME=${WORK}/semver-keys/ambient
+  # gpg takes ${HOME}/.gnupg as its default home under any HOME, and the default home's sockets are
+  # the agent of the person running the suite.
+  gnupg_home=$(realpath -m -- "${GNUPGHOME:-${HOME}/.gnupg}")
+  default_home=$(realpath -m -- "${HOME}/.gnupg")
+  [[ -n ${GNUPGHOME:-} && ${gnupg_home} != "${default_home}" ]] || {
+    printf 'checks/test.sh: GNUPGHOME is unset or is gpg'"'"'s default home\n' >&2
+    exit 2
+  }
   export GIT_AUTHOR_NAME=checks GIT_AUTHOR_EMAIL=checks@invalid GIT_COMMITTER_NAME=checks GIT_COMMITTER_EMAIL=checks@invalid
   if [[ "${only}" == windows ]]; then
     project_cases
