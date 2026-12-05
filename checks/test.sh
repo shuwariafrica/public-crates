@@ -625,13 +625,188 @@ package_cases() {
   expect "package: the skip is in the run's summary" 0 "awaiting windows-reactor 0.101.0" printf '%s\n' "${PACKAGE_SUMMARY}"
 }
 
+# gpg over the throwaway key home <name>, unattended.
+semver_gpg() {
+  local home=$1
+  shift
+  gpg --homedir "${WORK}/semver-keys/${home}" --batch --quiet --pinentry-mode loopback --passphrase '' "$@"
+}
+
+# A signing key in the new key home <name>; its primary's fingerprint printed.
+semver_key() {
+  local listing
+  mkdir -p -- "${WORK}/semver-keys"
+  (umask 077 && mkdir -- "${WORK}/semver-keys/$1")
+  semver_gpg "$1" --quick-gen-key "$1 <$1@example.invalid>" ed25519 sign never 2>/dev/null
+  listing=$(semver_gpg "$1" --with-colons --list-keys)
+  awk -F: '$1 == "pub" {want = 1; next} $1 == "fpr" && want {print $10; exit}' <<<"${listing}"
+}
+
+# semver_world <dir> <how> <crate...>: the project shuwariafrica/crate-a, its workspace holding each
+# crate at 0.2.0 under a cargo stub that records what cargo semver-checks is asked, crates.io's
+# index holding each at 0.1.0 under a curl stub, public-crates' projects.json and keys/ naming the
+# tag signer SIGNER, and the project's upstream at <dir>/remote, where v0.1.0 is as <how> says:
+# signed by the tag signer, by a stranger, by a stranger whose certificate the signer's file in
+# keys/ also holds (smuggled), by the tag signer under a message that quotes a signature's first line
+# (quoted), by the tag signer where the project holds a branch named as the tagged commit's
+# abbreviation (shadowed), unsigned, a tag object naming another tag, a lightweight tag, missing, or
+# none, where crates.io holds no version either. Sets WORLD_COMMIT, the tagged commit.
+semver_world() {
+  local d=$1 how=$2 upstream object crate named=v0.1.0 home=signer message=release
+  shift 2
+  [[ ${how} != renamed ]] || named=v9.9.9
+  [[ ${how} != quoted ]] || message=$'release\n\n-----BEGIN PGP SIGNATURE-----\nquoted, not signed'
+  [[ ${how} != stranger && ${how} != smuggled ]] || home=stranger
+  upstream=${d}/remote/shuwariafrica/crate-a
+  mkdir -p -- "${d}/bin" "${d}/project" "${d}/gate/keys" "${d}/index/cr/at" "${d}/temp" "${d}/tmp" "${upstream}"
+  printf 'released\n' >"${upstream}/file"
+  repository "${upstream}"
+  WORLD_COMMIT=$(git -C "${upstream}" rev-parse HEAD)
+  printf 'object %s\ntype commit\ntag %s\ntagger Probe <probe@example.invalid> 1796000000 +0000\n\n%s\n' \
+    "${WORLD_COMMIT}" "${named}" "${message}" >"${d}/payload"
+  cp -- "${d}/payload" "${d}/object"
+  case ${how} in
+    signed | stranger | smuggled | renamed | quoted | shadowed)
+      semver_gpg "${home}" --yes --armor --detach-sign --output "${d}/payload.asc" "${d}/payload"
+      cat -- "${d}/payload.asc" >>"${d}/object"
+      ;;
+    *) ;; # unsigned, or no tag object
+  esac
+  case ${how} in
+    signed | stranger | smuggled | renamed | quoted | shadowed | unsigned)
+      object=$(git -C "${upstream}" hash-object -t tag -w -- "${d}/object")
+      git -C "${upstream}" update-ref refs/tags/v0.1.0 "${object}"
+      ;;
+    light) git -C "${upstream}" update-ref refs/tags/v0.1.0 "${WORLD_COMMIT}" ;;
+    *) ;; # missing, or none
+  esac
+  printf 'work\n' >"${d}/project/file"
+  repository "${d}/project"
+  [[ ${how} != shadowed ]] || git -C "${d}/project" branch "${WORLD_COMMIT:0:12}"
+  jq -n --arg signer "${SIGNER}" '{projects: {"crate-a": {repository: "shuwariafrica/crate-a", tag_signers: [$signer]}}}' \
+    >"${d}/gate/projects.json"
+  semver_gpg signer --armor --export "${SIGNER}" >"${d}/gate/keys/${SIGNER}.asc"
+  [[ ${how} != smuggled ]] || semver_gpg stranger --armor --export >>"${d}/gate/keys/${SIGNER}.asc"
+  for crate in "$@"; do
+    [[ ${how} == none ]] ||
+      printf '{"name":"%s","vers":"0.1.0","deps":[],"cksum":"","features":{},"yanked":false}\n' "${crate}" \
+        >"${d}/index/cr/at/${crate}"
+  done
+  jq -n -c '$ARGS.positional | {workspace_members: ., packages: [.[] | {id: ., name: ., version: "0.2.0", publish: null}]}' \
+    --args "$@" >"${d}/metadata.json"
+  cat >"${d}/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  metadata) cat -- "${METADATA:?}" ;;
+  semver-checks) printf 'cargo %s\ntarget %s\n' "$*" "${CARGO_TARGET_DIR:-}" >>"${RECORD:?}" ;;
+  *) exit 2 ;;
+esac
+STUB
+  # crates.io's sparse index: the file under INDEX the URL names, 404 where there is none.
+  cat >"${d}/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+url=${!#} output=
+while (($# > 0)); do
+  [[ $1 != --output ]] || output=$2
+  shift
+done
+file=${INDEX:?}/${url#https://index.crates.io/}
+if [[ -f ${file} ]]; then
+  cp -- "${file}" "${output:?}"
+  printf 200
+else
+  printf 404
+fi
+STUB
+  chmod +x "${d}/bin/cargo" "${d}/bin/curl"
+  : >"${d}/record"
+}
+
+# semver_run <dir> <path> [<name>=<value>...]: semver-checks.sh in the world at <dir>, on <path>
+# after its stubs, with RUNNER_TEMP at <dir>/temp unless an assignment says otherwise.
+semver_run() {
+  local d=$1 path=$2 found
+  shift 2
+  found=$(PATH="${d}/bin:${path}" type -P cargo)
+  [[ "${found}" == "${d}/bin/cargo" ]]
+  found=$(PATH="${d}/bin:${path}" type -P curl)
+  [[ "${found}" == "${d}/bin/curl" ]]
+  run_in "${d}/project" env PATH="${d}/bin:${path}" GIT_BASE="${d}/remote" METADATA="${d}/metadata.json" INDEX="${d}/index" \
+    RECORD="${d}/record" GITHUB_STEP_SUMMARY="${d}/summary" RUNNER_TEMP="${d}/temp" "$@" bash "${GATE}/checks/semver-checks.sh" \
+    "${d}/gate/projects.json" shuwariafrica/crate-a
+}
+
+# semver_case <how> <status> <text>: semver-checks.sh over a world whose v0.1.0 is as <how> says;
+# the world's directory in SEMVER_DIR.
+semver_case() {
+  SEMVER_DIR=$(mktemp -d -p "${WORK}")
+  semver_world "${SEMVER_DIR}" "$1" crate-a
+  expect "semver-checks: v0.1.0 ${1}, $3" "$2" "$3" semver_run "${SEMVER_DIR}" "${PATH}"
+}
+
+# run_record <dir> [<name>=<value>...]: semver_run over <dir> on PATH, then what the cargo stub recorded.
+run_record() {
+  local d=$1
+  shift
+  semver_run "${d}" "${PATH}" "$@" >/dev/null
+  cat -- "${d}/record"
+}
+
 semver_cases() {
+  local index chosen target
   # shellcheck source=checks/semver-checks.sh
   source "${GATE}/checks/semver-checks.sh"
   expect "semver-checks: a one-letter crate's index path" 0 "1/a" index_path a
   expect "semver-checks: a two-letter crate's index path" 0 "2/ab" index_path AB
   expect "semver-checks: a three-letter crate's index path" 0 "3/s/syn" index_path syn
   expect "semver-checks: a longer crate's index path" 0 "se/rd/serde_json" index_path Serde_json
+  index='{"vers":"0.3.0","yanked":false}
+{"vers":"0.4.0","yanked":false}
+{"vers":"0.4.1","yanked":true}
+{"vers":"0.5.0-alpha.1","yanked":false}
+{"vers":"0.5.0","yanked":false}'
+  expect "semver-checks: the baseline is the newest release at or below the current version, not a yanked one" 0 "0.4.0" \
+    line_of 0.4.0 baseline 0.4.9 <<<"${index}"
+  expect "semver-checks: a pre-release is no baseline while a release is" 0 "0.4.0" \
+    line_of 0.4.0 baseline 0.5.0-alpha.2 <<<"${index}"
+  expect "semver-checks: the current version, published, is its own baseline" 0 "0.5.0" \
+    line_of 0.5.0 baseline 0.5.0 <<<"${index}"
+  expect "semver-checks: a yanked pre-release where nothing else is at or below" 0 "0.1.0-alpha.1" \
+    line_of 0.1.0-alpha.1 baseline 0.1.0 <<<'{"vers":"0.1.0-alpha.1","yanked":true}'
+  chosen=$(baseline 0.2.0 <<<"${index}")
+  expect "semver-checks: no baseline where every version is above the current one" 0 "" test -z "${chosen}"
+
+  SIGNER=$(semver_key signer)
+  semver_key stranger >/dev/null
+  semver_case signed 0 "--baseline-rev"
+  expect "semver-checks: the signed release's commit is the baseline, by its twelve-character abbreviation" 0 \
+    "cargo semver-checks --package crate-a --baseline-rev ${WORLD_COMMIT:0:12}"$'\n' cat "${SEMVER_DIR}/record"
+  expect "semver-checks: cargo semver-checks builds under the run's own directory in RUNNER_TEMP" 0 \
+    $'\ntarget '"${SEMVER_DIR}/temp/" cat "${SEMVER_DIR}/record"
+  target=$(sed -n 's/^target //p' "${SEMVER_DIR}/record")
+  expect "semver-checks: the run's target directory is gone after the run" 0 "" test ! -e "${target:?}"
+  expect "semver-checks: the release's ref is gone after the run" 1 "" \
+    git -C "${SEMVER_DIR}/project" rev-parse --verify --quiet refs/semver-baseline/v0.1.0
+  semver_case quoted 0 "--baseline-rev"
+  SEMVER_DIR=$(mktemp -d -p "${WORK}")
+  semver_world "${SEMVER_DIR}" signed crate-a
+  expect "semver-checks: with no RUNNER_TEMP, cargo semver-checks builds under the run's own temporary directory" 0 \
+    $'\ntarget '"${SEMVER_DIR}/tmp/" run_record "${SEMVER_DIR}" RUNNER_TEMP= TMPDIR="${SEMVER_DIR}/tmp"
+  # The refusal names this world's commit, so the world is made before the text is.
+  SEMVER_DIR=$(mktemp -d -p "${WORK}")
+  semver_world "${SEMVER_DIR}" shadowed crate-a
+  expect "semver-checks: v0.1.0 shadowed, a branch named as the abbreviation is refused" 1 \
+    "${WORLD_COMMIT:0:12} does not name ${WORLD_COMMIT} alone in this repository" semver_run "${SEMVER_DIR}" "${PATH}"
+  expect "semver-checks: a refused abbreviation runs no cargo semver-checks" 0 "" test ! -s "${SEMVER_DIR}/record"
+  semver_case stranger 1 "no tag signer of the project made v0.1.0's signature"
+  semver_case smuggled 1 "which signed v0.1.0, is not one of the project's tag signers"
+  semver_case unsigned 1 "v0.1.0 is not signed"
+  semver_case renamed 1 "the tag object fetched as v0.1.0 is v9.9.9"
+  semver_case light 1 "v0.1.0 names a commit, not a signed tag object"
+  semver_case missing 1 "the release's tag v0.1.0 cannot be fetched from shuwariafrica/crate-a"
+  expect "semver-checks: a refused release runs no cargo semver-checks" 0 "" test ! -s "${SEMVER_DIR}/record"
+  semver_case none 0 "crate-a skipped, no version of it on crates.io"
+  expect "semver-checks: a crate with no release runs no cargo semver-checks" 0 "" test ! -s "${SEMVER_DIR}/record"
 }
 
 # native_path <dir>: the PATH on which a Windows job's native programs run. Git Bash's own where this
@@ -672,10 +847,10 @@ line_of() {
 # The scripts a Windows job runs over native_path's jq: one licence across crates that carry one,
 # each crate on crates.io compared, and the licence handed to the steps as its own value.
 native_cases() {
-  local dir native one found
+  local dir native one
   dir=$(mktemp -d -p "${WORK}")
   native=$(native_path "${dir}/native")
-  mkdir -p "${dir}/licence/a/src" "${dir}/licence/b/src" "${dir}/semver/bin"
+  mkdir -p "${dir}/licence/a/src" "${dir}/licence/b/src"
   printf '[workspace]\nmembers = ["a", "b"]\nresolver = "3"\n\n[workspace.package]\nlicense = "Apache-2.0"\n' >"${dir}/licence/Cargo.toml"
   printf '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2024"\nlicense.workspace = true\n' >"${dir}/licence/a/Cargo.toml"
   printf '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2024"\nlicense.workspace = true\n' >"${dir}/licence/b/Cargo.toml"
@@ -684,31 +859,11 @@ native_cases() {
   printf '                           Version 2.0, January 2004\n' >"${dir}/licence/LICENSE"
   expect "own-licence: crates of one licence, from a native jq, carry one" 0 "own-licence: Apache-2.0, its text in LICENSE" \
     run_in "${dir}/licence" env PATH="${native}" bash "${GATE}/checks/own-licence.sh" Apache-2.0
-  # crates.io's index holds both crates; cargo semver-checks records what it is asked.
-  cat >"${dir}/semver/bin/cargo" <<'STUB'
-#!/usr/bin/env bash
-case "$1" in
-  metadata) printf '{"workspace_members":["a","b"],"packages":[{"id":"a","name":"crate-a","publish":null},{"id":"b","name":"crate-b","publish":null}]}\n' ;;
-  semver-checks) printf 'cargo %s\n' "$*" >>"${RECORD:?}" ;;
-  *) exit 2 ;;
-esac
-STUB
-  cat >"${dir}/semver/bin/curl" <<'STUB'
-#!/usr/bin/env bash
-case "${!#}" in
-  https://index.crates.io/cr/at/crate-a | https://index.crates.io/cr/at/crate-b) printf 200 ;;
-  *) printf 404 ;;
-esac
-STUB
-  chmod +x "${dir}/semver/bin/cargo" "${dir}/semver/bin/curl"
-  found=$(PATH="${dir}/semver/bin:${native}" type -P cargo)
-  [[ "${found}" == "${dir}/semver/bin/cargo" ]]
-  found=$(PATH="${dir}/semver/bin:${native}" type -P curl)
-  [[ "${found}" == "${dir}/semver/bin/curl" ]]
-  : >"${dir}/semver/record"
-  expect "semver-checks: each crate on crates.io compared, by names from a native jq" 0 "+ cargo semver-checks --package crate-a --package crate-b" \
-    run_in "${dir}/semver" env PATH="${dir}/semver/bin:${native}" RECORD="${dir}/semver/record" GITHUB_STEP_SUMMARY="${dir}/semver/summary" \
-    bash "${GATE}/checks/semver-checks.sh"
+  # crates.io's index holds both crates, and the project's signed v0.1.0 is their release.
+  semver_world "${dir}/semver" signed crate-a crate-b
+  expect "semver-checks: each crate on crates.io compared with its signed release, by names from a native jq" 0 \
+    "+ cargo semver-checks --package crate-a --package crate-b --baseline-rev ${WORLD_COMMIT:0:12} (v0.1.0)" \
+    semver_run "${dir}/semver" "${native}"
   one='{"projects": {"crate-a": {"repository": "shuwariafrica/crate-a", "repository_id": 1001, "crates": ["crate-a"],
     "crates_io_owners": ["arashi01"], "tag_signers": ["20BBB4E4F90F3CE6F9BBFCDB78A12350D373DF6B"], "signing_key": null,
     "first_version": "0.1.0", "platforms": ["linux-x64", "windows-x64"], "license": "MPL-2.0"}}}'
@@ -716,8 +871,16 @@ STUB
     line_of licence=MPL-2.0 project "${one}" PATH="${native}"
 }
 
+# The agents gpg started for the throwaway key homes.
+stop_agents() {
+  local home
+  for home in "${WORK}"/semver-keys/*/; do
+    [[ ! -d ${home} ]] || gpgconf --homedir "${home%/}" --kill all 2>/dev/null || true # none was started
+  done
+}
+
 main() {
-  local self only=${1:-}
+  local self only=${1:-} gnupg_home default_home
   [[ -z "${only}" || "${only}" == windows ]] || {
     printf 'usage: checks/test.sh [windows]\n' >&2
     exit 2
@@ -725,8 +888,20 @@ main() {
   self=$(realpath -- "${BASH_SOURCE[0]}")
   GATE=$(cd -- "$(dirname -- "${self}")/.." && pwd)
   WORK=$(mktemp -d)
-  trap '((BASHPID == '"${BASHPID}"')) && rm -rf -- "${WORK}"' EXIT
+  trap '((BASHPID == '"${BASHPID}"')) && stop_agents && rm -rf -- "${WORK}"' EXIT
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  # A gpg a case starts without naming a home reaches this empty one, never a person's keys or agent.
+  mkdir -- "${WORK}/semver-keys"
+  (umask 077 && mkdir -- "${WORK}/semver-keys/ambient")
+  export GNUPGHOME=${WORK}/semver-keys/ambient
+  # gpg takes ${HOME}/.gnupg as its default home under any HOME, and the default home's sockets are
+  # the agent of the person running the suite.
+  gnupg_home=$(realpath -m -- "${GNUPGHOME:-${HOME}/.gnupg}")
+  default_home=$(realpath -m -- "${HOME}/.gnupg")
+  [[ -n ${GNUPGHOME:-} && ${gnupg_home} != "${default_home}" ]] || {
+    printf 'checks/test.sh: GNUPGHOME is unset or is gpg'"'"'s default home\n' >&2
+    exit 2
+  }
   export GIT_AUTHOR_NAME=checks GIT_AUTHOR_EMAIL=checks@invalid GIT_COMMITTER_NAME=checks GIT_COMMITTER_EMAIL=checks@invalid
   if [[ "${only}" == windows ]]; then
     project_cases

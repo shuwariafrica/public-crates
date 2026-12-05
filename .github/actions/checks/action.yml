@@ -138,7 +138,9 @@ runs:
       working-directory: ${{ inputs.project }}
       env:
         GATE: ${{ steps.gate.outputs.root }}
-      run: bash "${GATE}/checks/semver-checks.sh"
+        GIT_BASE: ${{ github.server_url }}
+        REPOSITORY: ${{ steps.project.outputs.repository }}
+      run: bash "${GATE}/checks/semver-checks.sh" "${GATE}/projects.json" "${REPOSITORY}"
     - name: Each packaged crate, built unpacked
       if: ${{ !cancelled() && inputs.packaged != '' && steps.toolchain.outcome == 'success' }}
       shell: bash
