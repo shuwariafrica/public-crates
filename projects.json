@@ -28,7 +28,8 @@
         "pamba",
         "pamba-host",
         "pamba-windows",
-        "pamba-windows-build"
+        "pamba-windows-build",
+        "pamba-windows-reactor"
       ],
       "crates_io_owners": [
         "arashi01"
